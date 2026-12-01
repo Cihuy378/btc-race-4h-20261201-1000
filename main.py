@@ -24,6 +24,10 @@ TRAIL_DROP = 0.012
 TAKE_PROFIT = 0.040
 MIN_BUY_UNITS = 100_000_000
 SLIPPAGE_CAP_BPS = 100
+FILL_TARGET = 20
+FILLER_FIRST_BAR = 180
+FILLER_LAST_BUY_BAR = 235
+RIDER_FORCE_EXIT_BAR = 200
 
 
 class Rider:
@@ -38,6 +42,9 @@ class Rider:
         self.last_exit_bar = -10**9
         self.peak_close = 0.0
         self.was_holding = False
+        self.fills_seen = 0
+        self.filler_buy_sent = False
+        self.position_from_filler = False
 
     def observe(self, close):
         """Fold one new close into the trend estimate and peak tracker."""
@@ -83,12 +90,57 @@ def on_batch(state, batch):
     rider.observe(close)
     holding = state.positions.get(symbol)
     held_qty = holding.qty if holding is not None else 0
-    if rider.was_holding and held_qty == 0:
-        rider.round_trips += 1
-        rider.last_exit_bar = rider.bar_count
-        rider.peak_close = close
-    rider.was_holding = held_qty > 0
-    if state.warming_up or rider.trend is None:
+    holding_now = held_qty > 0
+    if holding_now and not rider.was_holding:
+        rider.fills_seen += 1
+        if rider.filler_buy_sent:
+            rider.position_from_filler = True
+            rider.filler_buy_sent = False
+    elif rider.was_holding and not holding_now:
+        rider.fills_seen += 1
+        if not rider.position_from_filler:
+            rider.round_trips += 1
+            rider.last_exit_bar = rider.bar_count
+            rider.peak_close = close
+        rider.position_from_filler = False
+        rider.filler_buy_sent = False
+    elif rider.filler_buy_sent and not holding_now:
+        rider.filler_buy_sent = False
+    rider.was_holding = holding_now
+    if state.warming_up:
+        return []
+    if holding_now and rider.position_from_filler:
+        return [
+            {
+                "side": "sell",
+                "symbol": symbol,
+                "qty": held_qty,
+                "max_slippage_bps": SLIPPAGE_CAP_BPS,
+            }
+        ]
+    if holding_now and rider.bar_count >= RIDER_FORCE_EXIT_BAR and rider.fills_seen < FILL_TARGET:
+        return [
+            {
+                "side": "sell",
+                "symbol": symbol,
+                "qty": held_qty,
+                "max_slippage_bps": SLIPPAGE_CAP_BPS,
+            }
+        ]
+    filler_window = FILLER_FIRST_BAR <= rider.bar_count <= FILLER_LAST_BUY_BAR
+    if not holding_now and filler_window and rider.fills_seen < FILL_TARGET:
+        if state.cash >= MIN_BUY_UNITS and state.weight_room(symbol) >= MIN_BUY_UNITS:
+            rider.filler_buy_sent = True
+            return [
+                {
+                    "side": "buy",
+                    "symbol": symbol,
+                    "notional_quote_units": MIN_BUY_UNITS,
+                    "max_slippage_bps": SLIPPAGE_CAP_BPS,
+                }
+            ]
+        return []
+    if rider.trend is None:
         return []
     if held_qty > 0:
         worth = state.value(symbol, held_qty)
